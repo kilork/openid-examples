@@ -301,7 +301,7 @@ async fn reply_authorize(
             return response_unauthorized();
         }
     };
-    attempts.write().await.start(state, pkce);
+    attempts.write().await.start(state, pkce, nonce);
 
     // Not the url: it carries the state and the nonce of this login.
     info!("authorize: login started");

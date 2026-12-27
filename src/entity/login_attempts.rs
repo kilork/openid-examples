@@ -61,9 +61,9 @@ pub struct LoginAttempts {
 }
 
 impl LoginAttempts {
-    /// Registers a login started with `state` and returns the nonce its ID
-    /// token has to carry.
-    pub fn start(&mut self, state: String, pkce: Pkce) -> String {
+    /// Registers a login started with `state`, whose authorization request
+    /// carried `nonce`: the ID token of that login has to carry it too.
+    pub fn start(&mut self, state: String, pkce: Pkce, nonce: String) {
         let now = Instant::now();
         self.expire(now);
         if self.map.len() >= MAX_PENDING_LOGINS {
@@ -71,17 +71,15 @@ impl LoginAttempts {
                 self.map.remove(&oldest);
             }
         }
-        let nonce = uuid::Uuid::new_v4().to_string();
         self.map.insert(
             state.clone(),
             LoginAttempt {
                 pkce,
-                nonce: nonce.clone(),
+                nonce,
                 started: now,
             },
         );
         self.order.push_back(state);
-        nonce
     }
 
     /// Takes the login started with `state`, so that each login can be
@@ -119,24 +117,38 @@ mod tests {
 
     use super::*;
 
-    fn started(n: usize) -> (LoginAttempts, Vec<String>) {
+    /// `n` started logins with their `state`, and the nonce each was sent
+    /// with.
+    fn started(n: usize) -> (LoginAttempts, Vec<(String, String)>) {
         let mut attempts = LoginAttempts::default();
-        let states = (0..n)
+        let logins = (0..n)
             .map(|_| {
                 let state = uuid::Uuid::new_v4().to_string();
-                attempts.start(state.clone(), generate_s256_pkce());
-                state
+                let nonce = uuid::Uuid::new_v4().to_string();
+                attempts.start(state.clone(), generate_s256_pkce(), nonce.clone());
+                (state, nonce)
             })
             .collect();
-        (attempts, states)
+        (attempts, logins)
+    }
+
+    #[test]
+    fn a_login_keeps_the_verifier_and_nonce_it_was_sent_with() {
+        let (attempts, logins) = started(3);
+        for (state, sent_nonce) in &logins {
+            let attempt = attempts.map.get(state).expect("pending");
+            // The ID token comes back with the nonce the request carried, so
+            // the stored one has to be exactly that.
+            assert_eq!(attempt.nonce(), sent_nonce);
+        }
     }
 
     #[test]
     fn every_login_gets_its_own_verifier_and_nonce() {
-        let (attempts, states) = started(3);
-        let taken: Vec<_> = states
+        let (attempts, logins) = started(3);
+        let taken: Vec<_> = logins
             .iter()
-            .map(|state| attempts.map.get(state).expect("pending"))
+            .map(|(state, _)| attempts.map.get(state).expect("pending"))
             .collect();
         for (i, a) in taken.iter().enumerate() {
             for b in taken.iter().skip(i + 1) {
@@ -149,7 +161,7 @@ mod tests {
     #[test]
     fn a_login_is_completed_once() {
         let (mut attempts, states) = started(1);
-        let state = &states[0];
+        let state = &states[0].0;
         assert!(
             attempts.take(state).is_some(),
             "the first callback completes it"
@@ -165,26 +177,31 @@ mod tests {
     #[test]
     fn a_login_expires() {
         let (mut attempts, states) = started(2);
-        attempts.map.get_mut(&states[0]).expect("pending").started = Instant::now() - LOGIN_TIMEOUT;
+        attempts.map.get_mut(&states[0].0).expect("pending").started =
+            Instant::now() - LOGIN_TIMEOUT;
         assert!(
-            attempts.take(&states[1]).is_some(),
+            attempts.take(&states[1].0).is_some(),
             "the newer login is still valid"
         );
         assert!(
             attempts.map.is_empty(),
             "the expired one is dropped by the same call"
         );
-        assert!(attempts.take(&states[0]).is_none());
+        assert!(attempts.take(&states[0].0).is_none());
     }
 
     #[test]
     fn the_oldest_login_is_dropped_at_the_cap() {
         let (mut attempts, states) = started(MAX_PENDING_LOGINS);
         let extra = uuid::Uuid::new_v4().to_string();
-        attempts.start(extra.clone(), generate_s256_pkce());
+        attempts.start(
+            extra.clone(),
+            generate_s256_pkce(),
+            uuid::Uuid::new_v4().to_string(),
+        );
         assert_eq!(attempts.map.len(), MAX_PENDING_LOGINS);
-        assert!(attempts.take(&states[0]).is_none(), "the oldest gave way");
-        assert!(attempts.take(&states[1]).is_some());
+        assert!(attempts.take(&states[0].0).is_none(), "the oldest gave way");
+        assert!(attempts.take(&states[1].0).is_some());
         assert!(attempts.take(&extra).is_some());
     }
 }
